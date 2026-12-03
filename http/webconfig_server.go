@@ -1285,10 +1285,11 @@ func (s *WebconfigServer) ForwardSuccessKafkaMessages(messages []common.EventMes
 			continue
 		}
 		mac := m.DeviceId[4:]
-		transactionUuid := transactionId
-		if len(transactionUuid) == 0 {
-			transactionUuid = s.AppName() + "_____" + uuid.New().String()
+		uuidPart := transactionId
+		if len(uuidPart) == 0 {
+			uuidPart = uuid.New().String()
 		}
+		transactionUuid := s.AppName() + "_____" + uuidPart
 		m.TransactionUuid = &transactionUuid
 
 		bbytes, err := json.Marshal(m)

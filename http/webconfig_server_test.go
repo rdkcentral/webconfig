@@ -189,7 +189,7 @@ func TestForwardSuccessKafkaMessagesUsesRequestTransactionId(t *testing.T) {
 	var sent common.EventMessage
 	assert.NilError(t, json.Unmarshal(value, &sent))
 	assert.Assert(t, sent.TransactionUuid != nil)
-	assert.Equal(t, *sent.TransactionUuid, "req-tx-1")
+	assert.Equal(t, *sent.TransactionUuid, server.AppName()+"_____req-tx-1")
 	assert.Equal(t, string(msg.Headers[0].Value), "audit-2")
 	_, hasBody := findLogEntry(t, hook, "send").Data["output_body"]
 	assert.Assert(t, hasBody)
