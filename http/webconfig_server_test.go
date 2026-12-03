@@ -195,6 +195,21 @@ func TestForwardSuccessKafkaMessagesUsesRequestTransactionId(t *testing.T) {
 	assert.Assert(t, hasBody)
 }
 
+func TestForwardSuccessKafkaMessagesGeneratesTransactionIdWithoutHeader(t *testing.T) {
+	server, producer, _ := newCaptureKafkaProducerServer()
+	namespace := "lan"
+	messages := []common.EventMessage{{Namespace: &namespace, DeviceId: "mac:001122334455"}}
+
+	server.ForwardSuccessKafkaMessages(messages, log.Fields{"audit_id": "audit-3"}, http.Header{})
+	msg := <-producer.input
+	value, err := msg.Value.Encode()
+	assert.NilError(t, err)
+	var sent common.EventMessage
+	assert.NilError(t, json.Unmarshal(value, &sent))
+	assert.Assert(t, sent.TransactionUuid != nil)
+	assert.Assert(t, strings.HasPrefix(*sent.TransactionUuid, server.AppName()+"_____"))
+}
+
 func TestBoundedKafkaPayload(t *testing.T) {
 	payload := make([]byte, maxKafkaProducerLogPayloadBytes)
 	bounded, truncated := boundedKafkaPayload(payload)

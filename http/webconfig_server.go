@@ -34,6 +34,7 @@ import (
 
 	"github.com/IBM/sarama"
 	"github.com/go-akka/configuration"
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/rdkcentral/webconfig/common"
 	"github.com/rdkcentral/webconfig/db"
@@ -1284,9 +1285,11 @@ func (s *WebconfigServer) ForwardSuccessKafkaMessages(messages []common.EventMes
 			continue
 		}
 		mac := m.DeviceId[4:]
-		if len(transactionId) > 0 {
-			m.TransactionUuid = &transactionId
+		transactionUuid := transactionId
+		if len(transactionUuid) == 0 {
+			transactionUuid = s.AppName() + "_____" + uuid.New().String()
 		}
+		m.TransactionUuid = &transactionUuid
 
 		bbytes, err := json.Marshal(m)
 		if err != nil {
