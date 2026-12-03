@@ -101,41 +101,68 @@ func (c *Consumer) Cleanup(sarama.ConsumerGroupSession) error {
 	return nil
 }
 
-func (c *Consumer) handleNotification(kafkaKey string, bbytes []byte, fields log.Fields) (*common.EventMessage, []string, error) {
+// isSubdocAlreadySuccess reports whether the subdoc targeted by a success notification is already
+// in the success (Deployed) state at the same version. It must run before db.UpdateDocumentState,
+// which changes that state. Lookup errors return false so UpdateDocumentState reports them as before.
+func (c *Consumer) isSubdocAlreadySuccess(cpeMac string, m *common.EventMessage) bool {
+	if len(m.Reports) > 0 || m.HttpStatusCode != nil || m.Namespace == nil || m.ApplicationStatus == nil {
+		return false
+	}
+	if *m.ApplicationStatus != "success" {
+		return false
+	}
+	subdoc, err := c.GetSubDocument(cpeMac, *m.Namespace)
+	if err != nil {
+		return false
+	}
+	// same version rule as db.UpdateDocumentState, which skips the update on a version mismatch
+	if subdoc.Version() != nil && m.Version != nil && *subdoc.Version() != *m.Version {
+		return false
+	}
+	return subdoc.State() != nil && *subdoc.State() == common.Deployed
+}
+
+// handleNotification also returns whether the notification's subdoc was already success before this update
+func (c *Consumer) handleNotification(kafkaKey string, bbytes []byte, fields log.Fields) (*common.EventMessage, []string, bool, error) {
 	var m common.EventMessage
 	err := json.Unmarshal(bbytes, &m)
 	if err != nil {
-		return nil, nil, common.NewError(err)
+		return nil, nil, false, common.NewError(err)
 	}
 
 	fields["body"] = m
 	cpeMac, err := m.Validate(true)
 	if err != nil {
-		return nil, nil, common.NewError(err)
+		return nil, nil, false, common.NewError(err)
 	}
 
 	// bind the body-claimed device identity to the broker-assigned message key
 	// an empty key means the broker sent no routing identity; reject to prevent spoofing
 	keyMac := strings.ToUpper(strings.TrimPrefix(kafkaKey, "mac:"))
 	if len(keyMac) == 0 {
-		return nil, nil, common.NewError(fmt.Errorf("device_id %v missing kafka key", cpeMac))
+		return nil, nil, false, common.NewError(fmt.Errorf("device_id %v missing kafka key", cpeMac))
 	}
 	if keyMac != cpeMac {
-		return nil, nil, common.NewError(fmt.Errorf("device_id %v does not match kafka key %v", cpeMac, keyMac))
+		return nil, nil, false, common.NewError(fmt.Errorf("device_id %v does not match kafka key %v", cpeMac, keyMac))
 	}
 
 	if m.ErrorDetails != nil && *m.ErrorDetails == "max_retry_reached" {
-		return &m, nil, nil
+		return &m, nil, false, nil
 	}
 
 	fields["cpemac"] = cpeMac
 	fields["cpe_mac"] = cpeMac
+	alreadySuccess := c.isSubdocAlreadySuccess(cpeMac, &m)
+	// a duplicate success needs no write, except telemetry whose expiry is refreshed on every success
+	if alreadySuccess && !(*m.Namespace == "telemetry" && c.SupplementaryPrecookEnabled() && c.SupplementaryPrecookStateTTLDays() > 0) {
+		return &m, nil, true, nil
+	}
 	updatedSubdocIds, err := db.UpdateDocumentState(c.DatabaseClient, cpeMac, &m, fields)
 	if err != nil {
 		// NOTE return the *eventMessage
-		return &m, updatedSubdocIds, common.NewError(err)
+		return &m, updatedSubdocIds, false, common.NewError(err)
 	}
-	return &m, updatedSubdocIds, nil
+	return &m, updatedSubdocIds, alreadySuccess, nil
 }
 
 // NOTE we choose to return an EventMessage object just to pass along the metricsAgent
@@ -250,6 +277,7 @@ func (c *Consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim saram
 			logMessage := "discarded"
 			var m *common.EventMessage
 			var updatedSubdocIds []string
+			var alreadySuccess bool
 
 			eventName, rptHeaderValue := getEventName(message)
 			switch eventName {
@@ -259,10 +287,10 @@ func (c *Consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim saram
 			case "mqtt-state":
 				header, bbytes := util.ParseHttp(message.Value)
 				fields["destination"] = header.Get("Destination")
-				m, updatedSubdocIds, err = c.handleNotification(kafkaKey, bbytes, fields)
+				m, updatedSubdocIds, alreadySuccess, err = c.handleNotification(kafkaKey, bbytes, fields)
 				logMessage = "ok"
 			case "webpa-state":
-				m, updatedSubdocIds, err = c.handleNotification(kafkaKey, message.Value, fields)
+				m, updatedSubdocIds, alreadySuccess, err = c.handleNotification(kafkaKey, message.Value, fields)
 				logMessage = "ok"
 			}
 
@@ -284,7 +312,11 @@ func (c *Consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim saram
 					log.WithFields(fields).Error("errors")
 				}
 			} else {
-				forwardMessage = true
+				if alreadySuccess {
+					log.WithFields(fields).Warn("skip forwarding: subdoc state was already success before this notification")
+				} else {
+					forwardMessage = true
+				}
 				if shouldLogConsumerSuccess(c.KafkaProducerEnabled(), m, c.KafkaLoggingMode()) {
 					log.WithFields(fields).Info(logMessage)
 				}
