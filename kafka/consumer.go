@@ -153,6 +153,10 @@ func (c *Consumer) handleNotification(kafkaKey string, bbytes []byte, fields log
 	fields["cpemac"] = cpeMac
 	fields["cpe_mac"] = cpeMac
 	alreadySuccess := c.isSubdocAlreadySuccess(cpeMac, &m)
+	// a duplicate success needs no write, except telemetry whose expiry is refreshed on every success
+	if alreadySuccess && !(*m.Namespace == "telemetry" && c.SupplementaryPrecookEnabled() && c.SupplementaryPrecookStateTTLDays() > 0) {
+		return &m, nil, true, nil
+	}
 	updatedSubdocIds, err := db.UpdateDocumentState(c.DatabaseClient, cpeMac, &m, fields)
 	if err != nil {
 		// NOTE return the *eventMessage

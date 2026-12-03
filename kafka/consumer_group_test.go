@@ -37,7 +37,11 @@ import (
 // fakeNotificationDB implements only the db calls reached by ConsumeClaim for subdoc-report notifications
 type fakeNotificationDB struct {
 	db.DatabaseClient
-	subdocs map[string]*common.SubDocument
+	subdocs     map[string]*common.SubDocument
+	precook     bool
+	ttlDays     int
+	setCalls    int
+	setExpiries []*int
 }
 
 func (f *fakeNotificationDB) GetRootDocumentLabels(string) (prometheus.Labels, error) {
@@ -51,11 +55,17 @@ func (f *fakeNotificationDB) GetSubDocument(_, groupId string) (*common.SubDocum
 	return nil, fmt.Errorf("subdoc %v not found", groupId)
 }
 
-func (f *fakeNotificationDB) SetSubDocument(string, string, *common.SubDocument, ...interface{}) error {
+func (f *fakeNotificationDB) SetSubDocument(_, _ string, s *common.SubDocument, _ ...interface{}) error {
+	f.setCalls++
+	f.setExpiries = append(f.setExpiries, s.Expiry())
 	return nil
 }
 
-func (f *fakeNotificationDB) SupplementaryPrecookEnabled() bool { return false }
+func (f *fakeNotificationDB) IsDbNotFound(error) bool { return false }
+
+func (f *fakeNotificationDB) SupplementaryPrecookEnabled() bool { return f.precook }
+
+func (f *fakeNotificationDB) SupplementaryPrecookStateTTLDays() int { return f.ttlDays }
 
 func (f *fakeNotificationDB) Metrics() *common.AppMetrics { return nil }
 
@@ -93,8 +103,12 @@ func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
 		subdocs       map[string]*common.SubDocument
 		namespace     string
 		version       string
+		precook       bool
+		ttlDays       int
 		wantForwarded int
 		wantWarn      bool
+		wantSetCalls  int
+		wantExpiry    bool
 	}{
 		{
 			name:          "already success is not forwarded",
@@ -103,6 +117,7 @@ func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
 			version:       "v1",
 			wantForwarded: 0,
 			wantWarn:      true,
+			wantSetCalls:  0,
 		},
 		{
 			name:          "failure state is forwarded",
@@ -110,6 +125,7 @@ func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
 			namespace:     "telemetry",
 			version:       "v1",
 			wantForwarded: 1,
+			wantSetCalls:  1,
 		},
 		{
 			name:          "success at a different version is forwarded",
@@ -117,6 +133,7 @@ func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
 			namespace:     "telemetry",
 			version:       "v2",
 			wantForwarded: 1,
+			wantSetCalls:  0,
 		},
 		{
 			name: "success on another namespace does not suppress",
@@ -127,6 +144,38 @@ func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
 			namespace:     "other",
 			version:       "v1",
 			wantForwarded: 1,
+			wantSetCalls:  1,
+		},
+		{
+			name:          "duplicate telemetry still refreshes expiry and is not forwarded",
+			subdocs:       map[string]*common.SubDocument{"telemetry": common.NewSubDocument(nil, &v1, &deployed, nil, nil, nil)},
+			namespace:     "telemetry",
+			version:       "v1",
+			precook:       true,
+			ttlDays:       7,
+			wantForwarded: 0,
+			wantWarn:      true,
+			wantSetCalls:  1,
+			wantExpiry:    true,
+		},
+		{
+			name:          "duplicate non-telemetry is not written or forwarded",
+			subdocs:       map[string]*common.SubDocument{"other": common.NewSubDocument(nil, &v1, &deployed, nil, nil, nil)},
+			namespace:     "other",
+			version:       "v1",
+			precook:       true,
+			ttlDays:       7,
+			wantForwarded: 0,
+			wantWarn:      true,
+			wantSetCalls:  0,
+		},
+		{
+			name:          "subdoc read failure is not treated as duplicate",
+			subdocs:       map[string]*common.SubDocument{},
+			namespace:     "other",
+			version:       "v1",
+			wantForwarded: 0,
+			wantSetCalls:  0,
 		},
 	}
 	for _, tc := range tests {
@@ -134,8 +183,9 @@ func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
 			hook := logtest.NewGlobal()
 			defer hook.Reset()
 
+			fakeDB := &fakeNotificationDB{subdocs: tc.subdocs, precook: tc.precook, ttlDays: tc.ttlDays}
 			server := &wchttp.WebconfigServer{
-				DatabaseClient: &fakeNotificationDB{subdocs: tc.subdocs},
+				DatabaseClient: fakeDB,
 				AsyncProducer:  &fakeAsyncProducer{input: make(chan *sarama.ProducerMessage, 10)},
 			}
 			server.SetKafkaProducerEnabled(true)
@@ -154,6 +204,10 @@ func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
 			assert.NilError(t, <-done)
 
 			assert.Equal(t, len(server.AsyncProducer.(*fakeAsyncProducer).input), tc.wantForwarded)
+			assert.Equal(t, fakeDB.setCalls, tc.wantSetCalls)
+			if tc.wantExpiry {
+				assert.Assert(t, fakeDB.setExpiries[0] != nil)
+			}
 			warned := false
 			for _, e := range hook.AllEntries() {
 				if e.Level == log.WarnLevel && e.Message == "skip forwarding: subdoc state was already success before this notification" {
