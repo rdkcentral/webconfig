@@ -18,16 +18,152 @@
 package kafka
 
 import (
+	"context"
 	"encoding/base64"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/IBM/sarama"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rdkcentral/webconfig/common"
+	"github.com/rdkcentral/webconfig/db"
 	wchttp "github.com/rdkcentral/webconfig/http"
 	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"gotest.tools/assert"
 )
+
+// fakeNotificationDB implements only the db calls reached by ConsumeClaim for subdoc-report notifications
+type fakeNotificationDB struct {
+	db.DatabaseClient
+	subdocs map[string]*common.SubDocument
+}
+
+func (f *fakeNotificationDB) GetRootDocumentLabels(string) (prometheus.Labels, error) {
+	return prometheus.Labels{}, nil
+}
+
+func (f *fakeNotificationDB) GetSubDocument(_, groupId string) (*common.SubDocument, error) {
+	if s, ok := f.subdocs[groupId]; ok {
+		return s, nil
+	}
+	return nil, fmt.Errorf("subdoc %v not found", groupId)
+}
+
+func (f *fakeNotificationDB) SetSubDocument(string, string, *common.SubDocument, ...interface{}) error {
+	return nil
+}
+
+func (f *fakeNotificationDB) SupplementaryPrecookEnabled() bool { return false }
+
+func (f *fakeNotificationDB) Metrics() *common.AppMetrics { return nil }
+
+type fakeAsyncProducer struct {
+	sarama.AsyncProducer
+	input chan *sarama.ProducerMessage
+}
+
+func (p *fakeAsyncProducer) Input() chan<- *sarama.ProducerMessage { return p.input }
+
+type fakeConsumeSession struct {
+	sarama.ConsumerGroupSession
+	ctx    context.Context
+	marked chan struct{}
+}
+
+func (s *fakeConsumeSession) Context() context.Context { return s.ctx }
+
+func (s *fakeConsumeSession) MarkMessage(*sarama.ConsumerMessage, string) { s.marked <- struct{}{} }
+
+type fakeConsumeClaim struct {
+	sarama.ConsumerGroupClaim
+	msgs chan *sarama.ConsumerMessage
+}
+
+func (c *fakeConsumeClaim) Messages() <-chan *sarama.ConsumerMessage { return c.msgs }
+
+func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
+	const mac = "AABBCCDDEEFF"
+	deployed := common.Deployed
+	failure := common.Failure
+	v1 := "v1"
+	tests := []struct {
+		name          string
+		subdocs       map[string]*common.SubDocument
+		namespace     string
+		version       string
+		wantForwarded int
+		wantWarn      bool
+	}{
+		{
+			name:          "already success is not forwarded",
+			subdocs:       map[string]*common.SubDocument{"telemetry": common.NewSubDocument(nil, &v1, &deployed, nil, nil, nil)},
+			namespace:     "telemetry",
+			version:       "v1",
+			wantForwarded: 0,
+			wantWarn:      true,
+		},
+		{
+			name:          "failure state is forwarded",
+			subdocs:       map[string]*common.SubDocument{"telemetry": common.NewSubDocument(nil, &v1, &failure, nil, nil, nil)},
+			namespace:     "telemetry",
+			version:       "v1",
+			wantForwarded: 1,
+		},
+		{
+			name:          "success at a different version is forwarded",
+			subdocs:       map[string]*common.SubDocument{"telemetry": common.NewSubDocument(nil, &v1, &deployed, nil, nil, nil)},
+			namespace:     "telemetry",
+			version:       "v2",
+			wantForwarded: 1,
+		},
+		{
+			name: "success on another namespace does not suppress",
+			subdocs: map[string]*common.SubDocument{
+				"telemetry": common.NewSubDocument(nil, &v1, &deployed, nil, nil, nil),
+				"other":     common.NewSubDocument(nil, &v1, &failure, nil, nil, nil),
+			},
+			namespace:     "other",
+			version:       "v1",
+			wantForwarded: 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := logtest.NewGlobal()
+			defer hook.Reset()
+
+			server := &wchttp.WebconfigServer{
+				DatabaseClient: &fakeNotificationDB{subdocs: tc.subdocs},
+				AsyncProducer:  &fakeAsyncProducer{input: make(chan *sarama.ProducerMessage, 10)},
+			}
+			server.SetKafkaProducerEnabled(true)
+			c := NewConsumer(server, 1000, nil, "cluster", 0, nil)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			session := &fakeConsumeSession{ctx: ctx, marked: make(chan struct{}, 1)}
+			claim := &fakeConsumeClaim{msgs: make(chan *sarama.ConsumerMessage, 1)}
+			done := make(chan error, 1)
+			go func() { done <- c.ConsumeClaim(session, claim) }()
+
+			value := fmt.Sprintf(`{"device_id":"mac:%s","namespace":"%s","application_status":"success","version":"%s"}`, mac, tc.namespace, tc.version)
+			claim.msgs <- &sarama.ConsumerMessage{Key: []byte("mac:" + mac), Value: []byte(value)}
+			<-session.marked // MarkMessage runs after the state update and before the forward decision
+			cancel()
+			assert.NilError(t, <-done)
+
+			assert.Equal(t, len(server.AsyncProducer.(*fakeAsyncProducer).input), tc.wantForwarded)
+			warned := false
+			for _, e := range hook.AllEntries() {
+				if e.Level == log.WarnLevel && e.Message == "skip forwarding: subdoc state was already success before this notification" {
+					warned = true
+				}
+			}
+			assert.Equal(t, warned, tc.wantWarn)
+		})
+	}
+}
 
 func TestKafkaSuccessLoggingMode(t *testing.T) {
 	message := &common.EventMessage{}
