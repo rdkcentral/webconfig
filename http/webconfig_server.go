@@ -34,7 +34,6 @@ import (
 
 	"github.com/IBM/sarama"
 	"github.com/go-akka/configuration"
-	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/rdkcentral/webconfig/common"
 	"github.com/rdkcentral/webconfig/db"
@@ -1214,11 +1213,7 @@ func (s *WebconfigServer) ForwardKafkaMessage(kbytes []byte, m *common.EventMess
 		log.WithFields(tfields).Error(common.NewError(err))
 		return
 	}
-	outMessage := &sarama.ProducerMessage{
-		Topic: s.KafkaProducerTopic(),
-		Key:   sarama.ByteEncoder(kbytes),
-		Value: sarama.ByteEncoder(bbytes),
-	}
+	outMessage := newKafkaProducerMessage(s.KafkaProducerTopic(), kbytes, bbytes, tfields)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -1239,7 +1234,25 @@ func (s *WebconfigServer) ForwardKafkaMessage(kbytes []byte, m *common.EventMess
 	tfields["logger"] = s.KafkaProducerLogger()
 	tfields["output_topic"] = outMessage.Topic
 	tfields["output_key"] = string(kbytes)
+	if tfields["kafka_operation"] == "state_correction_send" {
+		common.UpdateLogFields(tfields, producerOutputBodyFields(bbytes))
+	}
 	log.WithFields(tfields).Info(logMessage + "; send")
+}
+
+// newKafkaProducerMessage builds a message carrying the audit_id header from the log fields.
+func newKafkaProducerMessage(topic string, key, value []byte, tfields log.Fields) *sarama.ProducerMessage {
+	auditId, _ := tfields["audit_id"].(string)
+	return &sarama.ProducerMessage{
+		Topic:   topic,
+		Key:     sarama.ByteEncoder(key),
+		Value:   sarama.ByteEncoder(value),
+		Headers: []sarama.RecordHeader{{Key: []byte("audit_id"), Value: []byte(auditId)}},
+	}
+}
+
+func producerOutputBodyFields(payload []byte) log.Fields {
+	return common.FilterLogFields(producerErrorPayloadFields(payload))
 }
 
 func kafkaProducerLogFields(fields log.Fields) log.Fields {
@@ -1258,11 +1271,12 @@ func kafkaProducerLogFields(fields log.Fields) log.Fields {
 	return producerFields
 }
 
-func (s *WebconfigServer) ForwardSuccessKafkaMessages(messages []common.EventMessage, fields log.Fields) {
+func (s *WebconfigServer) ForwardSuccessKafkaMessages(messages []common.EventMessage, fields log.Fields, rHeader http.Header) {
 	tfields := kafkaProducerLogFields(fields)
 	tfields["logger"] = s.KafkaProducerLogger()
 	tfields["kafka_operation"] = "state_correction_send"
 	tfields["output_topic"] = s.KafkaProducerTopic()
+	transactionId := rHeader.Get(common.HeaderTransactionId)
 
 	for _, m := range messages {
 		if len(m.DeviceId) != 16 {
@@ -1270,8 +1284,9 @@ func (s *WebconfigServer) ForwardSuccessKafkaMessages(messages []common.EventMes
 			continue
 		}
 		mac := m.DeviceId[4:]
-		transactionUuid := s.AppName() + "_____" + uuid.New().String()
-		m.TransactionUuid = &transactionUuid
+		if len(transactionId) > 0 {
+			m.TransactionUuid = &transactionId
+		}
 
 		bbytes, err := json.Marshal(m)
 		if err != nil {
@@ -1279,11 +1294,7 @@ func (s *WebconfigServer) ForwardSuccessKafkaMessages(messages []common.EventMes
 			log.WithFields(tfields).Error(common.NewError(err))
 			return
 		}
-		outMessage := &sarama.ProducerMessage{
-			Topic: s.KafkaProducerTopic(),
-			Key:   sarama.ByteEncoder(strings.ToLower(mac)),
-			Value: sarama.ByteEncoder(bbytes),
-		}
+		outMessage := newKafkaProducerMessage(s.KafkaProducerTopic(), []byte(strings.ToLower(mac)), bbytes, tfields)
 
 		sent := func() (ok bool) {
 			defer func() {
@@ -1304,7 +1315,9 @@ func (s *WebconfigServer) ForwardSuccessKafkaMessages(messages []common.EventMes
 		}
 
 		tfields["output_key"] = mac
-		log.WithFields(tfields).Info("send")
+		sendFields := maps.Clone(tfields)
+		common.UpdateLogFields(sendFields, producerOutputBodyFields(bbytes))
+		log.WithFields(sendFields).Info("send")
 	}
 }
 

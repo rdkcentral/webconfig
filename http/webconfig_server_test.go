@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IBM/sarama"
 	"github.com/MicahParks/keyfunc/v2"
 	"github.com/go-akka/configuration"
 	"github.com/golang-jwt/jwt/v5"
@@ -37,6 +38,7 @@ import (
 	"github.com/rdkcentral/webconfig/common"
 	"github.com/rdkcentral/webconfig/security"
 	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"gotest.tools/assert"
 )
 
@@ -123,6 +125,74 @@ func TestKafkaProducerLogFieldsAllowlist(t *testing.T) {
 	assert.Equal(t, fields["subdoc_id"], "lan")
 	assert.Equal(t, fields["event_name"], "mqtt-get")
 	assert.Equal(t, fields["kafka_operation"], nil)
+}
+
+type captureAsyncProducer struct {
+	sarama.AsyncProducer
+	input chan *sarama.ProducerMessage
+}
+
+func (p *captureAsyncProducer) Input() chan<- *sarama.ProducerMessage {
+	return p.input
+}
+
+func newCaptureKafkaProducerServer() (*WebconfigServer, *captureAsyncProducer, *logtest.Hook) {
+	server := NewWebconfigServer(sc, true)
+	server.SetKafkaProducerTopic("webconfigevents_red")
+	producer := &captureAsyncProducer{input: make(chan *sarama.ProducerMessage, 10)}
+	server.AsyncProducer = producer
+	return server, producer, logtest.NewGlobal()
+}
+
+func findLogEntry(t *testing.T, hook *logtest.Hook, message string) *log.Entry {
+	t.Helper()
+	for _, e := range hook.AllEntries() {
+		if e.Message == message {
+			return e
+		}
+	}
+	t.Fatalf("log entry %q not found", message)
+	return nil
+}
+
+func TestForwardKafkaMessageOutputBodyOnlyForStateCorrection(t *testing.T) {
+	server, producer, hook := newCaptureKafkaProducerServer()
+	namespace := "lan"
+	m := &common.EventMessage{Namespace: &namespace, DeviceId: "mac:001122334455"}
+
+	server.ForwardKafkaMessage([]byte("001122334455"), m, log.Fields{"audit_id": "audit-1", "kafka_operation": "state_correction_send"}, "ok")
+	msg := <-producer.input
+	assert.Equal(t, string(msg.Headers[0].Key), "audit_id")
+	assert.Equal(t, string(msg.Headers[0].Value), "audit-1")
+	body, ok := findLogEntry(t, hook, "ok; send").Data["output_body"].(map[string]interface{})
+	assert.Assert(t, ok)
+	assert.Equal(t, body["namespace"], "lan")
+
+	hook.Reset()
+	server.ForwardKafkaMessage([]byte("001122334455"), m, log.Fields{"audit_id": "audit-1", "kafka_operation": "producer_send"}, "ok")
+	<-producer.input
+	_, hasBody := findLogEntry(t, hook, "ok; send").Data["output_body"]
+	assert.Assert(t, !hasBody)
+}
+
+func TestForwardSuccessKafkaMessagesUsesRequestTransactionId(t *testing.T) {
+	server, producer, hook := newCaptureKafkaProducerServer()
+	namespace := "lan"
+	messages := []common.EventMessage{{Namespace: &namespace, DeviceId: "mac:001122334455"}}
+	rHeader := http.Header{}
+	rHeader.Set(common.HeaderTransactionId, "req-tx-1")
+
+	server.ForwardSuccessKafkaMessages(messages, log.Fields{"audit_id": "audit-2"}, rHeader)
+	msg := <-producer.input
+	value, err := msg.Value.Encode()
+	assert.NilError(t, err)
+	var sent common.EventMessage
+	assert.NilError(t, json.Unmarshal(value, &sent))
+	assert.Assert(t, sent.TransactionUuid != nil)
+	assert.Equal(t, *sent.TransactionUuid, "req-tx-1")
+	assert.Equal(t, string(msg.Headers[0].Value), "audit-2")
+	_, hasBody := findLogEntry(t, hook, "send").Data["output_body"]
+	assert.Assert(t, hasBody)
 }
 
 func TestBoundedKafkaPayload(t *testing.T) {
