@@ -384,10 +384,18 @@ func HashRootVersion(itf interface{}) string {
 }
 
 func UpdateDocumentState(c DatabaseClient, cpeMac string, m *common.EventMessage, fields log.Fields) ([]string, error) {
+	updatedSubdocIds, _, err := UpdateDocumentStateReportDuplicate(c, cpeMac, m, fields)
+	return updatedSubdocIds, err
+}
+
+// UpdateDocumentStateReportDuplicate behaves like UpdateDocumentState and also reports whether a subdoc-report
+// success found the subdoc already in success state at the same version. A duplicate success skips the write,
+// except telemetry, whose expiry is refreshed on every success.
+func UpdateDocumentStateReportDuplicate(c DatabaseClient, cpeMac string, m *common.EventMessage, fields log.Fields) ([]string, bool, error) {
 	updatedSubdocIds := []string{}
 	// TODO: original config-version-report for ble, NO-OP for now
 	if len(m.Reports) > 0 {
-		return updatedSubdocIds, nil
+		return updatedSubdocIds, false, nil
 	}
 
 	updatedTime := int(time.Now().UnixMilli())
@@ -399,7 +407,7 @@ func UpdateDocumentState(c DatabaseClient, cpeMac string, m *common.EventMessage
 	}
 	labels, err := c.GetRootDocumentLabels(cpeMac)
 	if err != nil {
-		return updatedSubdocIds, common.NewError(err)
+		return updatedSubdocIds, false, common.NewError(err)
 	}
 	labels["client"] = metricsAgent
 
@@ -408,14 +416,14 @@ func UpdateDocumentState(c DatabaseClient, cpeMac string, m *common.EventMessage
 	if m.HttpStatusCode != nil {
 		// all non-304 got discarded
 		if *m.HttpStatusCode != http.StatusNotModified {
-			return updatedSubdocIds, nil
+			return updatedSubdocIds, false, nil
 		}
 
 		// process 304
 		fields["src_caller"] = common.GetCaller()
 		doc, err := c.GetDocument(cpeMac, fields)
 		if err != nil {
-			return updatedSubdocIds, common.NewError(err)
+			return updatedSubdocIds, false, common.NewError(err)
 		}
 
 		newState := common.Deployed
@@ -429,16 +437,16 @@ func UpdateDocumentState(c DatabaseClient, cpeMac string, m *common.EventMessage
 				oldState := *oldSubdoc.State()
 
 				if err := c.SetSubDocument(cpeMac, groupId, newSubdoc, oldState, labels, fields); err != nil {
-					return updatedSubdocIds, common.NewError(err)
+					return updatedSubdocIds, false, common.NewError(err)
 				}
 			}
 		}
-		return updatedSubdocIds, nil
+		return updatedSubdocIds, false, nil
 	}
 
 	// subdoc-report, should have some validation already
 	if m.ApplicationStatus == nil || m.Namespace == nil {
-		return updatedSubdocIds, common.NewError(fmt.Errorf("ill-formatted event"))
+		return updatedSubdocIds, false, common.NewError(fmt.Errorf("ill-formatted event"))
 	}
 
 	state := common.Failure
@@ -451,13 +459,13 @@ func UpdateDocumentState(c DatabaseClient, cpeMac string, m *common.EventMessage
 		errorDetails := ""
 		errorDetailsPtr = &errorDetails
 	} else if *m.ApplicationStatus == "pending" {
-		return updatedSubdocIds, common.NewError(common.ErrPending)
+		return updatedSubdocIds, false, common.NewError(common.ErrPending)
 	}
 
 	targetGroupId := *m.Namespace
 	subdoc, err := c.GetSubDocument(cpeMac, *m.Namespace)
 	if err != nil {
-		return updatedSubdocIds, common.NewError(err)
+		return updatedSubdocIds, false, common.NewError(err)
 	}
 
 	var oldState int
@@ -467,14 +475,14 @@ func UpdateDocumentState(c DatabaseClient, cpeMac string, m *common.EventMessage
 			err := common.Http404Error{
 				Message: fmt.Sprintf("invalid state(%v) in db", oldState),
 			}
-			return updatedSubdocIds, common.NewError(err)
+			return updatedSubdocIds, false, common.NewError(err)
 		}
 	}
 
 	if subdoc.Version() != nil && m.Version != nil {
 		if *subdoc.Version() != *m.Version {
 			log.WithFields(fields).Warnf("skip update dbversion=%v, m.version=%v", *subdoc.Version(), *m.Version)
-			return updatedSubdocIds, nil
+			return updatedSubdocIds, false, nil
 		}
 	}
 
@@ -484,8 +492,15 @@ func UpdateDocumentState(c DatabaseClient, cpeMac string, m *common.EventMessage
 			err := common.Http404Error{
 				Message: fmt.Sprintf("invalid updated_time(%v) in db", docUpdatedTime),
 			}
-			return updatedSubdocIds, common.NewError(err)
+			return updatedSubdocIds, false, common.NewError(err)
 		}
+	}
+
+	// a success on a subdoc already in success state is a duplicate; detected here, before any write
+	alreadySuccess := state == common.Deployed && oldState == common.Deployed
+	telemetryExpiryRefresh := targetGroupId == "telemetry" && c.SupplementaryPrecookEnabled() && c.SupplementaryPrecookStateTTLDays() > 0
+	if alreadySuccess && !telemetryExpiryRefresh {
+		return updatedSubdocIds, true, nil
 	}
 
 	newSubdoc := common.NewSubDocument(nil, nil, &state, &updatedTime, errorCodePtr, errorDetailsPtr)
@@ -503,9 +518,9 @@ func UpdateDocumentState(c DatabaseClient, cpeMac string, m *common.EventMessage
 
 	err = c.SetSubDocument(cpeMac, targetGroupId, newSubdoc, oldState, labels, fields)
 	if err != nil {
-		return updatedSubdocIds, common.NewError(err)
+		return updatedSubdocIds, alreadySuccess, common.NewError(err)
 	}
-	return updatedSubdocIds, nil
+	return updatedSubdocIds, alreadySuccess, nil
 }
 
 func UpdateSubDocument(c DatabaseClient, cpeMac, subdocId string, newSubdoc, oldSubdoc *common.SubDocument, deviceVersionMap map[string]string, fields log.Fields) error {

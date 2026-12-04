@@ -101,27 +101,6 @@ func (c *Consumer) Cleanup(sarama.ConsumerGroupSession) error {
 	return nil
 }
 
-// isSubdocAlreadySuccess reports whether the subdoc targeted by a success notification is already
-// in the success (Deployed) state at the same version. It must run before db.UpdateDocumentState,
-// which changes that state. Lookup errors return false so UpdateDocumentState reports them as before.
-func (c *Consumer) isSubdocAlreadySuccess(cpeMac string, m *common.EventMessage) bool {
-	if len(m.Reports) > 0 || m.HttpStatusCode != nil || m.Namespace == nil || m.ApplicationStatus == nil {
-		return false
-	}
-	if *m.ApplicationStatus != "success" {
-		return false
-	}
-	subdoc, err := c.GetSubDocument(cpeMac, *m.Namespace)
-	if err != nil {
-		return false
-	}
-	// same version rule as db.UpdateDocumentState, which skips the update on a version mismatch
-	if subdoc.Version() != nil && m.Version != nil && *subdoc.Version() != *m.Version {
-		return false
-	}
-	return subdoc.State() != nil && *subdoc.State() == common.Deployed
-}
-
 // handleNotification also returns whether the notification's subdoc was already success before this update
 func (c *Consumer) handleNotification(kafkaKey string, bbytes []byte, fields log.Fields) (*common.EventMessage, []string, bool, error) {
 	var m common.EventMessage
@@ -152,12 +131,7 @@ func (c *Consumer) handleNotification(kafkaKey string, bbytes []byte, fields log
 
 	fields["cpemac"] = cpeMac
 	fields["cpe_mac"] = cpeMac
-	alreadySuccess := c.isSubdocAlreadySuccess(cpeMac, &m)
-	// a duplicate success needs no write, except telemetry whose expiry is refreshed on every success
-	if alreadySuccess && !(*m.Namespace == "telemetry" && c.SupplementaryPrecookEnabled() && c.SupplementaryPrecookStateTTLDays() > 0) {
-		return &m, nil, true, nil
-	}
-	updatedSubdocIds, err := db.UpdateDocumentState(c.DatabaseClient, cpeMac, &m, fields)
+	updatedSubdocIds, alreadySuccess, err := db.UpdateDocumentStateReportDuplicate(c.DatabaseClient, cpeMac, &m, fields)
 	if err != nil {
 		// NOTE return the *eventMessage
 		return &m, updatedSubdocIds, false, common.NewError(err)

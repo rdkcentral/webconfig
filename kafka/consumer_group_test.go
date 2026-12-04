@@ -41,6 +41,7 @@ type fakeNotificationDB struct {
 	precook     bool
 	ttlDays     int
 	setCalls    int
+	getCalls    int
 	setExpiries []*int
 }
 
@@ -49,6 +50,7 @@ func (f *fakeNotificationDB) GetRootDocumentLabels(string) (prometheus.Labels, e
 }
 
 func (f *fakeNotificationDB) GetSubDocument(_, groupId string) (*common.SubDocument, error) {
+	f.getCalls++
 	if s, ok := f.subdocs[groupId]; ok {
 		return s, nil
 	}
@@ -204,6 +206,7 @@ func TestConsumeClaimSkipForwardWhenSubdocAlreadySuccess(t *testing.T) {
 			assert.NilError(t, <-done)
 
 			assert.Equal(t, len(server.AsyncProducer.(*fakeAsyncProducer).input), tc.wantForwarded)
+			assert.Equal(t, fakeDB.getCalls, 1, "subdoc must be read once per notification")
 			assert.Equal(t, fakeDB.setCalls, tc.wantSetCalls)
 			if tc.wantExpiry {
 				assert.Assert(t, fakeDB.setExpiries[0] != nil)
