@@ -497,7 +497,8 @@ func UpdateDocumentStateReportDuplicate(c DatabaseClient, cpeMac string, m *comm
 	}
 
 	// a success on a subdoc already in success state is a duplicate; detected here, before any write
-	alreadySuccess := state == common.Deployed && oldState == common.Deployed
+	// duplicate only when both versions are present and equal; a mismatch already returned above
+	alreadySuccess := state == common.Deployed && oldState == common.Deployed && subdoc.Version() != nil && m.Version != nil
 	telemetryExpiryRefresh := targetGroupId == "telemetry" && c.SupplementaryPrecookEnabled() && c.SupplementaryPrecookStateTTLDays() > 0
 	if alreadySuccess && !telemetryExpiryRefresh {
 		return updatedSubdocIds, true, nil
