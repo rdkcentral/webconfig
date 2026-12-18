@@ -20,10 +20,77 @@ package db
 import (
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rdkcentral/webconfig/common"
 	"github.com/rdkcentral/webconfig/util"
+	log "github.com/sirupsen/logrus"
 	"gotest.tools/assert"
 )
+
+// fakeDuplicateDB implements only the calls reached by UpdateDocumentStateReportDuplicate for a subdoc-report
+type fakeDuplicateDB struct {
+	DatabaseClient
+	subdoc  *common.SubDocument
+	precook bool
+	ttlDays int
+	sets    int
+}
+
+func (f *fakeDuplicateDB) GetRootDocumentLabels(string) (prometheus.Labels, error) {
+	return prometheus.Labels{}, nil
+}
+
+func (f *fakeDuplicateDB) GetSubDocument(_, _ string) (*common.SubDocument, error) {
+	return f.subdoc, nil
+}
+
+func (f *fakeDuplicateDB) SetSubDocument(_, _ string, _ *common.SubDocument, _ ...interface{}) error {
+	f.sets++
+	return nil
+}
+
+func (f *fakeDuplicateDB) SupplementaryPrecookEnabled() bool { return f.precook }
+
+func (f *fakeDuplicateDB) SupplementaryPrecookStateTTLDays() int { return f.ttlDays }
+
+func TestUpdateDocumentStateReportDuplicate(t *testing.T) {
+	deployed := common.Deployed
+	v1 := "v1"
+	v2 := "v2"
+	tests := []struct {
+		name            string
+		namespace       string
+		status          string
+		storedVersion   *string
+		incomingVersion *string
+		precook         bool
+		ttlDays         int
+		wantDuplicate   bool
+		wantSets        int
+	}{
+		{name: "matching versions are duplicate", namespace: "other", status: "success", storedVersion: &v1, incomingVersion: &v1, wantDuplicate: true, wantSets: 0},
+		{name: "stored version nil is not duplicate", namespace: "other", status: "success", storedVersion: nil, incomingVersion: &v1, wantDuplicate: false, wantSets: 1},
+		{name: "incoming version nil is not duplicate", namespace: "other", status: "success", storedVersion: &v1, incomingVersion: nil, wantDuplicate: false, wantSets: 1},
+		{name: "both versions nil is not duplicate", namespace: "other", status: "success", storedVersion: nil, incomingVersion: nil, wantDuplicate: false, wantSets: 1},
+		{name: "version mismatch skips update", namespace: "other", status: "success", storedVersion: &v1, incomingVersion: &v2, wantDuplicate: false, wantSets: 0},
+		{name: "failure on deployed subdoc is not duplicate", namespace: "other", status: "failure", storedVersion: &v1, incomingVersion: &v1, wantDuplicate: false, wantSets: 1},
+		{name: "duplicate telemetry refreshes expiry", namespace: "telemetry", status: "success", storedVersion: &v1, incomingVersion: &v1, precook: true, ttlDays: 7, wantDuplicate: true, wantSets: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeDB := &fakeDuplicateDB{
+				subdoc:  common.NewSubDocument(nil, tc.storedVersion, &deployed, nil, nil, nil),
+				precook: tc.precook,
+				ttlDays: tc.ttlDays,
+			}
+			m := &common.EventMessage{ApplicationStatus: &tc.status, Namespace: &tc.namespace, Version: tc.incomingVersion}
+			_, duplicate, err := UpdateDocumentStateReportDuplicate(fakeDB, "AABBCCDDEEFF", m, log.Fields{})
+			assert.NilError(t, err)
+			assert.Equal(t, duplicate, tc.wantDuplicate)
+			assert.Equal(t, fakeDB.sets, tc.wantSets)
+		})
+	}
+}
 
 func TestHashRootVersion(t *testing.T) {
 	doc := common.NewDocument(nil)
