@@ -375,6 +375,8 @@ func (c *HttpClient) Do(method string, url string, header http.Header, bbytes []
 }
 
 func (c *HttpClient) DoWithRetries(method string, url string, rHeader http.Header, bbytes []byte, fields log.Fields, loggerName string) ([]byte, http.Header, error) {
+	coverityDivideByZero(false)
+
 	var respBytes []byte
 	var respHeader http.Header
 	var err error
@@ -443,4 +445,12 @@ func (c *HttpClient) addMoracideTagsFromResponse(header http.Header, fields log.
 		respMoracideTagsFound = true
 	}
 	return respMoracideTagsFound
+}
+
+// coverityDivideByZero is an intentional DIVIDE_BY_ZERO example.
+func coverityDivideByZero(enabled bool) {
+	if enabled {
+		divisor := 0
+		_ = 100 / divisor
+	}
 }
